@@ -71,7 +71,8 @@ let seq = 0
 // The call whose row is to stay in the answers: the one being revealed, or
 // the selected call or subcall. The worker keeps it, and the request and row
 // that hold it, within the answer's limits by leaving out older ones; only a
-// call that starts before what the worker reads is gone.
+// call that starts outside the transcript data the worker keeps (its bytes,
+// 50,000 records and subagent files read) is gone.
 function shownCall(): string | null {
   const key = read(revealing) ? `c${read(revealing)}` : read(selected)
   if (key?.startsWith('c')) return key.slice(1)

@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSyn
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import * as main from './worker.ts'
-import { projectDirName } from './locate.ts'
+import { projectDirName, TranscriptCache } from './locate.ts'
 import { assistant, backgroundSession, basicSession, jsonl, prompt, subagentMeta, toolUse } from './fixtures.ts'
 import type { TrajectoryAnswer } from './protocol.ts'
 
@@ -150,6 +150,14 @@ test('the shown call is kept through the trim, with its request and turn, and th
   assert.ok(!has(fit(many()), 'c10000'))
   // An id that holds nothing trims as no id does.
   assert.deepEqual(fit(many(), 'c-none'), fit(many()))
+  // With nothing shown, what stays is what it always was: the newest turn's
+  // newest requests, whole and in order; in one request, its newest calls.
+  const ids = (a: TrajectoryAnswer) => a.data!.turns.map((t) => ({ n: t.n, steps: t.steps.map((s) => ({ n: s.n, calls: s.calls.map((c) => c.id) })) }))
+  const calls = (n: number, from: number, to: number): string[] => Array.from({ length: to - from }, (_, i) => `c${n * 10_000 + from + i}`)
+  const newest = [{ n: 2, steps: [55, 56, 57, 58, 59, 60].map((n) => ({ n, calls: calls(n, 0, 30) })) }]
+  assert.deepEqual(ids(fit(many())), newest)
+  assert.deepEqual(ids(fit(many(), 'c-none')), newest)
+  assert.deepEqual(ids(fit(of([turn(1, [step(1, 2000)])]))), [{ n: 1, steps: [{ n: 1, calls: calls(1, 1814, 2000) }] }])
   // One request of many calls: the calls before the shown one go, not it.
   const one = fit(of([turn(1, [step(1, 2000)])]), 'c10000')
   assert.ok(JSON.stringify(one).length <= 384 * 1024)
@@ -293,4 +301,31 @@ test('the tooltip names the first 12 running subagents, then says how many more'
   assert.equal(lines.filter((l) => /^ {2}Explore · Description \d+ · /.test(l)).length, 12)
   assert.equal(lines.at(-2), '  and 1 more')
   assert.equal(lines.at(-1), 'Click to show in Claude Trajectory')
+})
+
+test('picking another session stops following the last one, even when its transcript can’t be read', async () => {
+  const dir = sessionDir()
+  writeFileSync(join(dir, `${S2}.jsonl`), jsonl(basicSession().map((l) => ({ ...(l as object), cwd: work }))))
+  worker = await mountWorker(main, { host: host() })
+  // S1 has no subagents folder yet: the worker looks for it once a second.
+  await worker.request('trajectory.get', { sessionId: S1 })
+  const read = TranscriptCache.prototype.read
+  TranscriptCache.prototype.read = async function (this: TranscriptCache, file: string) {
+    if (file.endsWith(`${S2}.jsonl`)) throw new Error('unreadable')
+    return read.call(this, file)
+  }
+  let a: TrajectoryAnswer
+  try {
+    a = await worker.request('trajectory.get', { sessionId: S2 })
+  } finally {
+    TranscriptCache.prototype.read = read
+  }
+  assert.equal(a.sessionId, S2)
+  assert.equal(a.data, null)
+  assert.ok(a.notice)
+  // S1 goes on: its folder appears and its transcript grows. Nothing follows it now.
+  mkdirSync(join(dir, S1, 'subagents'), { recursive: true })
+  appendFileSync(join(dir, `${S1}.jsonl`), jsonl([{ ...prompt(9, 'later'), cwd: work }]))
+  await new Promise((r) => setTimeout(r, 2500))
+  assert.deepEqual(worker.posts.filter((p) => p.event === 'trajectory.changed'), [])
 })

@@ -319,6 +319,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     answer.sessionId = session.id
     if (shown && shown.sessionId === session.id) answer.reveal = shown.callId
+    // Another session picked: the last one's follow stops here, not at its next
+    // good read, or a transcript that can't be read would leave it looking.
+    if (watchedId !== session.id) unwatch()
 
     let data: Trajectory
     try {
