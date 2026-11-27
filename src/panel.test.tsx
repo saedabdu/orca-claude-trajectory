@@ -295,8 +295,9 @@ test('a press while the panel was closed lands there when it opens', async () =>
 
 // From the press to the drawn row, through the real worker: the running agent
 // started last was started by another subagent, so it has no row of its own.
-// `later` is how many calls the outer subagent made after starting it.
-async function pressNested(later: number): Promise<void> {
+// `later` is how many calls the outer subagent made after starting it, and
+// `large` how many main-loop requests of ten long-input calls came after.
+async function pressNested(later: number, large = 0): Promise<void> {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'traj-home-')))
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'traj-ws-')))
   const saved = process.env.CLAUDE_CONFIG_DIR
@@ -305,7 +306,9 @@ async function pressNested(later: number): Promise<void> {
     const dir = join(home, 'projects', projectDirName(work))
     const sub = join(dir, S1, 'subagents')
     mkdirSync(sub, { recursive: true })
-    writeFileSync(join(dir, `${S1}.jsonl`), jsonl(backgroundSession().map((l) => ({ ...(l as object), cwd: work }))))
+    const long = (i: number) => Array.from({ length: 10 }, (_, j) => toolUse(`toolu_main_${i}_${j}`, 'Read', { file_path: 'x'.repeat(150), description: 'y'.repeat(150), note: 'z'.repeat(150) }))
+    const mainLater = Array.from({ length: large }, (_, i) => assistant(10_000 + i * 100, `main-later-${i}`, long(i), undefined, 'tool_use'))
+    writeFileSync(join(dir, `${S1}.jsonl`), jsonl([...backgroundSession(), ...mainLater].map((l) => ({ ...(l as object), cwd: work }))))
     // The top-level subagent starts the inner one in the background.
     const side = (lines: object[]) => jsonl(lines.map((l) => ({ ...l, isSidechain: true })))
     writeFileSync(join(sub, 'agent-a1b2c3.meta.json'), JSON.stringify(subagentMeta('toolu_bg', 'Map the parser')))
@@ -325,8 +328,10 @@ async function pressNested(later: number): Promise<void> {
   try {
     for (let i = 0; i < 250 && !worker.host.callsOf('statusBar.update').length; i++) await new Promise((r) => setTimeout(r, 20))
     assert.equal((worker.host.callsOf('statusBar.update')[0] as { text?: string })?.text, '2 subagents running')
+    let last: TrajectoryAnswer | null = null
+    const ask = async (input: unknown): Promise<TrajectoryAnswer> => (last = await worker.request('trajectory.get', input as never))
     view = await mount(panel, {
-      host: mockHost({ capabilities: ['workspace:read', 'agent:read'], requests: { 'trajectory.get': (input) => worker.request('trajectory.get', input) } }),
+      host: mockHost({ capabilities: ['workspace:read', 'agent:read'], requests: { 'trajectory.get': ask } }),
       persisted: { plugin: { showSubcalls: false } }
     })
     await view.settled()
@@ -340,6 +345,11 @@ async function pressNested(later: number): Promise<void> {
       // The row it sits under keeps to the subcall limit.
       const subs = JSON.stringify(view!.tree()).match(/"key":"stoolu_bg\//g) ?? []
       assert.equal(subs.length, Math.min(1 + later, LIMITS.subcalls))
+      if (!large) return
+      // Past the size cap: the answer fits, and says its older part is left out.
+      assert.ok(JSON.stringify(last).length <= 384 * 1024)
+      assert.ok(last!.data!.truncated)
+      assert.ok(drawn('Only the newest part of this session is shown.'))
     }
     shows()
     // The session goes on changing: the next answer still holds the selected row.
@@ -360,6 +370,8 @@ async function pressNested(later: number): Promise<void> {
 test('the status bar’s press on a nested subagent opens the row it sits under, the nested one selected', () => pressNested(0))
 
 test('a nested subagent pressed after its parent made more calls than the row lists is still shown and selected', () => pressNested(LIMITS.subcalls))
+
+test('a nested subagent pressed in a session too large to send whole is still shown and selected', () => pressNested(LIMITS.subcalls, 55))
 
 const options = (): string[] => (view!.find({ label: 'Workspace' })!.props.options as { label: string }[]).map((o) => o.label)
 

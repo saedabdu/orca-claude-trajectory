@@ -127,6 +127,42 @@ test('the FIXED breakdown goes first, before any of the conversation', async () 
   assert.equal(out.truncated, false)
 })
 
+test('the shown call is kept through the trim, with its request and turn, and the newest request', async () => {
+  const { fit } = await import('./worker.ts')
+  const call = (i: number) => ({ id: `c${i}`, tool: 'Bash', summary: 'x'.repeat(80), at: 0, ms: 1, done: true, isError: false, by: null, input: Array.from({ length: 8 }, (_, k): [string, string] => [`k${k}`, 'v'.repeat(160)]), lines: ['l'.repeat(160), 'l'.repeat(160), 'l'.repeat(160)], chars: 1, tokens: 1, agentType: null, sub: [], quiet: false })
+  const step = (n: number, calls = 30) => ({ n, at: 0, firstAt: 0, endedAt: 1, status: 'done' as const, input: 1, output: 1, cacheRead: 0, text: 't'.repeat(200), stopReason: null, model: null, isCompacted: false, calls: Array.from({ length: calls }, (_, i) => call(n * 10_000 + i)) })
+  const turn = (n: number, steps: ReturnType<typeof step>[]) => ({ n, at: n, prompt: 'p', chars: 1, tokens: 1, earlier: false, auto: null, steps })
+  const of = (turns: ReturnType<typeof turn>[]): TrajectoryAnswer => ({
+    workspaces: [], workspaceId: 'ws', sessions: [], sessionId: S1, notice: null,
+    data: { turns, overhead: null, fixed: null, fixedTrimmed: false, truncated: false, requests: 60, calls: 1800, tps: null, next: null }
+  })
+  const has = (a: TrajectoryAnswer, id: string): boolean => a.data!.turns.some((t) => t.steps.some((s) => s.calls.some((c) => c.id === id)))
+  // Two turns of 30 requests: the oldest call of all is the one shown.
+  const many = () => of([turn(1, Array.from({ length: 30 }, (_, i) => step(i + 1))), turn(2, Array.from({ length: 30 }, (_, i) => step(i + 31)))])
+  const out = fit(many(), 'c10000')
+  assert.ok(JSON.stringify(out).length <= 384 * 1024)
+  assert.ok(out.data!.truncated)
+  assert.deepEqual(out.data!.turns.map((t) => t.n), [1, 2])
+  assert.equal(out.data!.turns[0].steps[0].n, 1)
+  assert.ok(has(out, 'c10000'))
+  assert.equal(out.data!.turns.at(-1)!.steps.at(-1)!.n, 60)
+  // Trimmed without it, the same answer loses that call.
+  assert.ok(!has(fit(many()), 'c10000'))
+  // An id that holds nothing trims as no id does.
+  assert.deepEqual(fit(many(), 'c-none'), fit(many()))
+  // One request of many calls: the calls before the shown one go, not it.
+  const one = fit(of([turn(1, [step(1, 2000)])]), 'c10000')
+  assert.ok(JSON.stringify(one).length <= 384 * 1024)
+  assert.equal(one.data!.turns[0].steps[0].calls[0].id, 'c10000')
+  assert.equal(one.data!.turns[0].steps[0].calls.at(-1)!.id, 'c11999')
+  // A subcall shown: the Agent call it is listed under stays.
+  const nested = many()
+  nested.data!.turns[0].steps[0].calls[0].sub = [{ id: 'inner', tool: 'Agent', summary: '', at: 0, ms: null, done: false, isError: false, by: 'Explore' }] as never
+  const kept = fit(nested, 'inner')
+  assert.ok(JSON.stringify(kept).length <= 384 * 1024)
+  assert.ok(has(kept, 'c10000'))
+})
+
 // ---------------------------------------------------------------- running subagents
 
 const sessionDir = (): string => join(home, 'projects', projectDirName(work))

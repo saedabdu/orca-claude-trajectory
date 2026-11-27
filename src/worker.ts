@@ -14,12 +14,13 @@ import { basename, isAbsolute, join } from 'node:path'
 import { claudeHome, liveSubagents, listSessions, readSubagents, SESSION_ID, TranscriptCache, type LiveSubagent } from './locate.ts'
 import { isAgentTool, plural, took } from './format.ts'
 import { build } from './transcript.ts'
-import type { Trajectory, TrajectoryAnswer, WorkspaceInfo } from './protocol.ts'
+import type { Call, Step, Trajectory, TrajectoryAnswer, WorkspaceInfo } from './protocol.ts'
 import { cut, stripControls } from './redact.ts'
 
 const MAX_ANSWER = 384 * 1024 // well under what a request may answer (1 MiB) and a panel may draw (512 KiB)
 const DEBOUNCE_MS = 600
 const TICK_MS = 15_000 // how far a running subagent's clock may fall behind while nothing is written
+const SEEK_MS = 1_000 // between looks for a followed session's subagents folder that is not there yet
 
 /** The status bar's pace and reach. Tests shorten `everyMs`. */
 export const STATUS = {
@@ -65,24 +66,54 @@ async function focusedWorkspace(orca: OrcaWorkerApi, all: Workspace[], home: str
 }
 
 // Drops the FIXED breakdown, then the oldest turns, then the oldest requests of
-// what is left, until the answer fits what a request may carry and a panel may
-// draw: the conversation matters more than what the overhead is made of.
-export function fit(answer: TrajectoryAnswer): TrajectoryAnswer {
+// what is left, then the oldest calls, until the answer fits what a request may
+// carry and a panel may draw: the conversation matters more than what the
+// overhead is made of. The newest turn and request always stay.
+//
+// `keep` is the call whose row is shown, as `build()` got it: whatever holds it
+// is passed over (its turn, its request, the call or the Agent call it is listed
+// under), or the panel would lose the row it has open once a session grows past
+// the cap. With nothing kept, the order is the same.
+export function fit(answer: TrajectoryAnswer, keep: string | null = null): TrajectoryAnswer {
   const data = answer.data
   if (!data) return answer
+  const holds = (c: Call): boolean => keep != null && (c.id === keep || c.sub.some((sc) => sc.id === keep))
+  const stepHolds = (s: Step): boolean => s.calls.some(holds)
   while (JSON.stringify(answer).length > MAX_ANSWER) {
     if (data.fixed) {
       data.fixed = null
       data.fixedTrimmed = true
       continue
     }
-    if (data.turns.length > 1) data.turns.shift()
-    else if (data.turns[0] && data.turns[0].steps.length > 1) data.turns[0].steps.shift()
-    else if (data.turns[0]?.steps[0]?.calls.length) data.turns[0].steps[0].calls.shift()
-    else break
+    if (!dropOldest(data, holds, stepHolds)) break
     data.truncated = true
   }
   return answer
+}
+
+// Removes the oldest turn, else request, else call that neither is the newest of
+// its kind nor holds the kept call. False when there is nothing left to remove.
+function dropOldest(data: Trajectory, holds: (c: Call) => boolean, stepHolds: (s: Step) => boolean): boolean {
+  const { turns } = data
+  const t = turns.findIndex((x, i) => i < turns.length - 1 && !x.steps.some(stepHolds))
+  if (t >= 0) {
+    turns.splice(t, 1)
+    return true
+  }
+  const steps = turns.flatMap((x) => x.steps.map((s) => ({ in: x.steps, s })))
+  const s = steps.find((x, i) => i < steps.length - 1 && !stepHolds(x.s))
+  if (s) {
+    s.in.splice(s.in.indexOf(s.s), 1)
+    return true
+  }
+  for (const x of steps) {
+    const c = x.s.calls.findIndex((y) => !holds(y))
+    if (c >= 0) {
+      x.s.calls.splice(c, 1)
+      return true
+    }
+  }
+  return false
 }
 
 // ---------------------------------------------------------------- running subagents
@@ -137,12 +168,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   let timer: ReturnType<typeof setTimeout> | null = null
   let tick: ReturnType<typeof setTimeout> | null = null
   let watchedId: string | null = null
+  let seeking: ReturnType<typeof setInterval> | null = null
 
   const unwatch = (): void => {
     for (const w of watchers) w.close()
     watchers = []
     watched = null
     watchedId = null
+    if (seeking) clearInterval(seeking)
+    seeking = null
     if (timer) clearTimeout(timer)
     timer = null
     if (tick) clearTimeout(tick)
@@ -175,26 +209,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     watchOne(file, changed)
     // The session's subagents folder appears with its first subagent, maybe
-    // after the watch began: until then, watch the folder it will appear in.
-    const sessionDir = join(dir, sessionId)
-    const subDir = join(sessionDir, 'subagents')
-    let parent: FSWatcher | null = null
-    const attach = (): boolean => {
-      if (!watchOne(subDir, changed)) return false
-      parent?.close()
-      parent = null
-      changed() // what was written before the watch began
-      return true
-    }
+    // after the watch began. A watch on the folder it appears in can't be
+    // trusted to say so: macOS reports nothing for a folder made in the first
+    // few milliseconds of a watch. So until it is there, try to watch it once
+    // a second: a failed watch reads no file, and the timer holds nothing open.
+    const subDir = join(dir, sessionId, 'subagents')
     if (watchOne(subDir, changed)) return
-    const waitFor = (): void => {
-      if (attach()) return
-      parent?.close()
-      parent = watchOne(sessionDir, (name) => (name === null || name === 'subagents') && attach())
-      parent ??= watchOne(dir, (name) => (name === null || name === sessionId) && waitFor())
-      attach() // it may have appeared while the watch was being set up
-    }
-    waitFor()
+    const seek = setInterval(() => {
+      if (!watchOne(subDir, changed)) return
+      clearInterval(seek)
+      if (seeking === seek) seeking = null
+      changed() // what was written before the watch began
+    }, SEEK_MS)
+    seek.unref()
+    seeking = seek
   }
 
   // A running subagent's clock moves while nothing is written: ask the panel to draw again.
@@ -306,7 +334,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     follow(session.id, session.file, session.dir)
     keepTime(session.id, data)
-    return fit({ ...answer, data })
+    return fit({ ...answer, data }, keepCall)
   })
 }
 
