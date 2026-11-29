@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSyn
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import * as main from './worker.ts'
-import { projectDirName } from './locate.ts'
+import { projectDirName, TranscriptCache } from './locate.ts'
 import { assistant, backgroundSession, basicSession, jsonl, prompt, subagentMeta, toolUse } from './fixtures.ts'
 import type { TrajectoryAnswer } from './protocol.ts'
 
@@ -125,6 +125,50 @@ test('the FIXED breakdown goes first, before any of the conversation', async () 
   assert.ok(out.fixedTrimmed)
   assert.equal(out.turns.length, 2)
   assert.equal(out.truncated, false)
+})
+
+test('the shown call is kept through the trim, with its request and turn, and the newest request', async () => {
+  const { fit } = await import('./worker.ts')
+  const call = (i: number) => ({ id: `c${i}`, tool: 'Bash', summary: 'x'.repeat(80), at: 0, ms: 1, done: true, isError: false, by: null, input: Array.from({ length: 8 }, (_, k): [string, string] => [`k${k}`, 'v'.repeat(160)]), lines: ['l'.repeat(160), 'l'.repeat(160), 'l'.repeat(160)], chars: 1, tokens: 1, agentType: null, sub: [], quiet: false })
+  const step = (n: number, calls = 30) => ({ n, at: 0, firstAt: 0, endedAt: 1, status: 'done' as const, input: 1, output: 1, cacheRead: 0, text: 't'.repeat(200), stopReason: null, model: null, isCompacted: false, calls: Array.from({ length: calls }, (_, i) => call(n * 10_000 + i)) })
+  const turn = (n: number, steps: ReturnType<typeof step>[]) => ({ n, at: n, prompt: 'p', chars: 1, tokens: 1, earlier: false, auto: null, steps })
+  const of = (turns: ReturnType<typeof turn>[]): TrajectoryAnswer => ({
+    workspaces: [], workspaceId: 'ws', sessions: [], sessionId: S1, notice: null,
+    data: { turns, overhead: null, fixed: null, fixedTrimmed: false, truncated: false, requests: 60, calls: 1800, tps: null, next: null }
+  })
+  const has = (a: TrajectoryAnswer, id: string): boolean => a.data!.turns.some((t) => t.steps.some((s) => s.calls.some((c) => c.id === id)))
+  // Two turns of 30 requests: the oldest call of all is the one shown.
+  const many = () => of([turn(1, Array.from({ length: 30 }, (_, i) => step(i + 1))), turn(2, Array.from({ length: 30 }, (_, i) => step(i + 31)))])
+  const out = fit(many(), 'c10000')
+  assert.ok(JSON.stringify(out).length <= 384 * 1024)
+  assert.ok(out.data!.truncated)
+  assert.deepEqual(out.data!.turns.map((t) => t.n), [1, 2])
+  assert.equal(out.data!.turns[0].steps[0].n, 1)
+  assert.ok(has(out, 'c10000'))
+  assert.equal(out.data!.turns.at(-1)!.steps.at(-1)!.n, 60)
+  // Trimmed without it, the same answer loses that call.
+  assert.ok(!has(fit(many()), 'c10000'))
+  // An id that holds nothing trims as no id does.
+  assert.deepEqual(fit(many(), 'c-none'), fit(many()))
+  // With nothing shown, what stays is what it always was: the newest turn's
+  // newest requests, whole and in order; in one request, its newest calls.
+  const ids = (a: TrajectoryAnswer) => a.data!.turns.map((t) => ({ n: t.n, steps: t.steps.map((s) => ({ n: s.n, calls: s.calls.map((c) => c.id) })) }))
+  const calls = (n: number, from: number, to: number): string[] => Array.from({ length: to - from }, (_, i) => `c${n * 10_000 + from + i}`)
+  const newest = [{ n: 2, steps: [55, 56, 57, 58, 59, 60].map((n) => ({ n, calls: calls(n, 0, 30) })) }]
+  assert.deepEqual(ids(fit(many())), newest)
+  assert.deepEqual(ids(fit(many(), 'c-none')), newest)
+  assert.deepEqual(ids(fit(of([turn(1, [step(1, 2000)])]))), [{ n: 1, steps: [{ n: 1, calls: calls(1, 1814, 2000) }] }])
+  // One request of many calls: the calls before the shown one go, not it.
+  const one = fit(of([turn(1, [step(1, 2000)])]), 'c10000')
+  assert.ok(JSON.stringify(one).length <= 384 * 1024)
+  assert.equal(one.data!.turns[0].steps[0].calls[0].id, 'c10000')
+  assert.equal(one.data!.turns[0].steps[0].calls.at(-1)!.id, 'c11999')
+  // A subcall shown: the Agent call it is listed under stays.
+  const nested = many()
+  nested.data!.turns[0].steps[0].calls[0].sub = [{ id: 'inner', tool: 'Agent', summary: '', at: 0, ms: null, done: false, isError: false, by: 'Explore' }] as never
+  const kept = fit(nested, 'inner')
+  assert.ok(JSON.stringify(kept).length <= 384 * 1024)
+  assert.ok(has(kept, 'c10000'))
 })
 
 // ---------------------------------------------------------------- running subagents
@@ -257,4 +301,31 @@ test('the tooltip names the first 12 running subagents, then says how many more'
   assert.equal(lines.filter((l) => /^ {2}Explore · Description \d+ · /.test(l)).length, 12)
   assert.equal(lines.at(-2), '  and 1 more')
   assert.equal(lines.at(-1), 'Click to show in Claude Trajectory')
+})
+
+test('picking another session stops following the last one, even when its transcript can’t be read', async () => {
+  const dir = sessionDir()
+  writeFileSync(join(dir, `${S2}.jsonl`), jsonl(basicSession().map((l) => ({ ...(l as object), cwd: work }))))
+  worker = await mountWorker(main, { host: host() })
+  // S1 has no subagents folder yet: the worker looks for it once a second.
+  await worker.request('trajectory.get', { sessionId: S1 })
+  const read = TranscriptCache.prototype.read
+  TranscriptCache.prototype.read = async function (this: TranscriptCache, file: string) {
+    if (file.endsWith(`${S2}.jsonl`)) throw new Error('unreadable')
+    return read.call(this, file)
+  }
+  let a: TrajectoryAnswer
+  try {
+    a = await worker.request('trajectory.get', { sessionId: S2 })
+  } finally {
+    TranscriptCache.prototype.read = read
+  }
+  assert.equal(a.sessionId, S2)
+  assert.equal(a.data, null)
+  assert.ok(a.notice)
+  // S1 goes on: its folder appears and its transcript grows. Nothing follows it now.
+  mkdirSync(join(dir, S1, 'subagents'), { recursive: true })
+  appendFileSync(join(dir, `${S1}.jsonl`), jsonl([{ ...prompt(9, 'later'), cwd: work }]))
+  await new Promise((r) => setTimeout(r, 2500))
+  assert.deepEqual(worker.posts.filter((p) => p.event === 'trajectory.changed'), [])
 })
